@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fabric Embedded Agent</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <div class="header-left">
+                <h1>Fabric Embedded Agent</h1>
+            </div>
+            <div class="header-right">
+                <span class="user-info">
+                    <span class="user-avatar">{{ user.name[0] if user.name else 'U' }}</span>
+                    <span class="user-name">{{ user.name or user.preferred_username or 'User' }}</span>
+                </span>
+                <a href="{{ url_for('identity.logout') }}" class="logout-button">Sign Out</a>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- PowerBI Report Section -->
+            <section class="report-section">
+                <div class="section-header">
+                    <h2>📊 PowerBI Report</h2>
+                    <div class="header-actions">
+                        <button id="toggleSettings" class="icon-button" title="Embed Settings">
+                            ⚙️
+                        </button>
+                        <button id="refreshReport" class="icon-button" title="Refresh Report">
+                            🔄
+                        </button>
+                    </div>
+                </div>
+
+                <div id="embedSettingsPanel" class="embed-settings-panel" style="display:none;">
+                    <form id="embedSettingsForm" class="embed-settings-form">
+                        <div class="settings-grid">
+                            <div class="field">
+                                <label for="workspaceId">Workspace ID</label>
+                                <input id="workspaceId" name="workspaceId" type="text" placeholder="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" value="{{ embed_settings.workspaceId or '' }}" required>
+                            </div>
+                            <div class="field">
+                                <label for="reportId">Report ID</label>
+                                <input id="reportId" name="reportId" type="text" placeholder="11111111-2222-3333-4444-555555555555" value="{{ embed_settings.reportId or '' }}" required>
+                            </div>
+                            <div class="field">
+                                <label for="datasetId">Dataset ID (optional)</label>
+                                <input id="datasetId" name="datasetId" type="text" placeholder="(optional)" value="{{ embed_settings.datasetId or '' }}">
+                            </div>
+                            <div class="field checkbox-field">
+                                <label for="rlsEnabled">Row-Level Security (RLS)</label>
+                                <div class="checkbox-row">
+                                    <input id="rlsEnabled" name="rlsEnabled" type="checkbox" {{ 'checked' if embed_settings.rlsEnabled else '' }}>
+                                    <span class="checkbox-hint">Use signed-in user identity for filtering</span>
+                                </div>
+                            </div>
+                            <div class="field field-wide">
+                                <label for="rlsRoles">RLS Roles (comma-separated)</label>
+                                <input id="rlsRoles" name="rlsRoles" type="text" placeholder="Sales, Finance" value="{{ (embed_settings.rlsRoles | join(', ')) if embed_settings.rlsRoles else '' }}">
+                            </div>
+                        </div>
+
+                        <div class="settings-actions">
+                            <button type="submit" class="primary-button">Apply</button>
+                            <button type="button" id="resetSettings" class="secondary-button" title="Revert to .env defaults">Reset to defaults</button>
+                            <button type="button" id="closeSettings" class="secondary-button">Close</button>
+                            <span id="settingsStatus" class="settings-status"></span>
+                        </div>
+                    </form>
+                </div>
+                <div id="reportContainer" class="report-container">
+                    <div class="loading-placeholder">
+                        <div class="spinner"></div>
+                        <p>Loading report...</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Chat Section -->
+            <section class="chat-section">
+                <div class="section-header">
+                    <h2>🤖 Data Agent Chat</h2>
+                    <button id="clearChat" class="icon-button" title="Clear Chat">
+                        🗑️
+                    </button>
+                </div>
+                <div class="chat-container">
+                    <div id="chatMessages" class="chat-messages">
+                        <div class="welcome-message">
+                            <p>👋 Hi! I'm your Fabric Data Agent. Ask me anything about your data!</p>
+                            <p class="hint">Try questions like:</p>
+                            <ul>
+                                <li>"What were the total sales last month?"</li>
+                                <li>"Show me the top 5 customers by revenue"</li>
+                                <li>"What's the trend in product returns?"</li>
+                            </ul>
+                        </div>
+                    </div>
+                    <div class="chat-input-container">
+                        <input 
+                            type="text" 
+                            id="chatInput" 
+                            class="chat-input" 
+                            placeholder="Ask a question about your data..."
+                            autocomplete="off"
+                        >
+                        <button id="sendButton" class="send-button">
+                            <span class="send-icon">➤</span>
+                        </button>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/powerbi-client@2.22.0/dist/powerbi.min.js"></script>
+    <script>
+        // PowerBI Embedding
+        let report = null;
+
+        function setStatus(message, isError = false) {
+            const el = document.getElementById('settingsStatus');
+            if (!el) return;
+            el.textContent = message || '';
+            el.className = `settings-status ${isError ? 'error' : 'ok'}`;
+        }
+
+        async function loadReport() {
+            const reportContainer = document.getElementById('reportContainer');
+            
+            try {
+                // Show loading state and fully reset any existing embed
+                reportContainer.innerHTML = `
+                    <div class="loading-placeholder">
+                        <div class="spinner"></div>
+                        <p>Loading report...</p>
+                    </div>
+                `;
+
+                // powerbi-client recommends reset() before re-embedding into the same container
+                if (window.powerbi && typeof window.powerbi.reset === 'function') {
+                    window.powerbi.reset(reportContainer);
+                }
+                report = null;
+
+                // Get embed info from API
+                const response = await fetch('/api/getembedinfo');
+                
+                if (!response.ok) {
+                    throw new Error('Failed to get embed info');
+                }
+                
+                const embedInfo = await response.json();
+                
+                if (embedInfo.error) {
+                    throw new Error(embedInfo.error);
+                }
+                
+                // Configure the embed settings
+                const embedConfig = {
+                    type: 'report',
+                    tokenType: window["powerbi-client"].models.TokenType.Embed,
+                    accessToken: embedInfo.accessToken,
+                    embedUrl: embedInfo.embedUrl,
+                    id: embedInfo.reportId,
+                    permissions: window["powerbi-client"].models.Permissions.Read,
+                    settings: {
+                        panes: {
+                            filters: { visible: false },
+                            pageNavigation: { visible: true }
+                        },
+                        background: window["powerbi-client"].models.BackgroundType.Transparent
+                    }
+                };
+                
+                // Clear container and embed the report
+                reportContainer.innerHTML = '';
+                report = powerbi.embed(reportContainer, embedConfig);
+                
+                // Handle report events
+                report.on('loaded', function() {
+                    console.log('Report loaded successfully');
+                });
+                
+                report.on('error', function(event) {
+                    console.error('Report error:', event.detail);
+                    showReportError('Error loading report. Please try refreshing.');
+                });
+                
+            } catch (error) {
+                console.error('Error loading report:', error);
+                showReportError(error.message || 'Failed to load report');
+            }
+        }
+
+        function showReportError(message) {
+            const reportContainer = document.getElementById('reportContainer');
+            reportContainer.innerHTML = `
+                <div class="error-placeholder">
+                    <p>⚠️ ${message}</p>
+                    <button onclick="loadReport()" class="retry-button">Retry</button>
+                </div>
+            `;
+        }
+
+        // Embed settings UI
+        const toggleSettingsButton = document.getElementById('toggleSettings');
+        const embedSettingsPanel = document.getElementById('embedSettingsPanel');
+        const embedSettingsForm = document.getElementById('embedSettingsForm');
+        const closeSettingsButton = document.getElementById('closeSettings');
+        const resetSettingsButton = document.getElementById('resetSettings');
+
+        function applySettingsToForm(settings) {
+            if (!settings) return;
+            const ws = document.getElementById('workspaceId');
+            const rpt = document.getElementById('reportId');
+            const ds = document.getElementById('datasetId');
+            const rlsEnabled = document.getElementById('rlsEnabled');
+            const roles = document.getElementById('rlsRoles');
+            if (ws) ws.value = settings.workspaceId || '';
+            if (rpt) rpt.value = settings.reportId || '';
+            if (ds) ds.value = settings.datasetId || '';
+            if (rlsEnabled) rlsEnabled.checked = !!settings.rlsEnabled;
+            if (roles) roles.value = (settings.rlsRoles && settings.rlsRoles.length) ? settings.rlsRoles.join(', ') : '';
+        }
+
+        function toggleSettings(forceOpen = null) {
+            const isOpen = embedSettingsPanel.style.display !== 'none';
+            const nextOpen = forceOpen === null ? !isOpen : forceOpen;
+            embedSettingsPanel.style.display = nextOpen ? 'block' : 'none';
+            if (nextOpen) {
+                setStatus('');
+            }
+        }
+
+        toggleSettingsButton?.addEventListener('click', () => toggleSettings());
+        closeSettingsButton?.addEventListener('click', () => toggleSettings(false));
+
+        embedSettingsForm?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            setStatus('Saving…');
+
+            const payload = {
+                workspaceId: document.getElementById('workspaceId')?.value?.trim(),
+                reportId: document.getElementById('reportId')?.value?.trim(),
+                datasetId: document.getElementById('datasetId')?.value?.trim(),
+                rlsEnabled: !!document.getElementById('rlsEnabled')?.checked,
+                rlsRoles: document.getElementById('rlsRoles')?.value
+            };
+
+            try {
+                const resp = await fetch('/api/embedsettings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json();
+                if (!resp.ok) {
+                    const details = (data && data.details && Array.isArray(data.details)) ? data.details.join(' • ') : (data?.error || 'Failed to save settings');
+                    setStatus(details, true);
+                    return;
+                }
+
+                applySettingsToForm(data?.settings);
+
+                setStatus('Saved. Reloading report…');
+                await loadReport();
+                setStatus('Report updated.');
+            } catch (err) {
+                setStatus(err?.message || 'Failed to save settings', true);
+            }
+        });
+
+        resetSettingsButton?.addEventListener('click', async () => {
+            setStatus('Resetting…');
+            try {
+                const resp = await fetch('/api/embedsettings/reset', { method: 'POST' });
+                const data = await resp.json();
+                if (!resp.ok) {
+                    setStatus(data?.error || 'Failed to reset settings', true);
+                    return;
+                }
+                applySettingsToForm(data?.settings);
+                setStatus('Reset. Reloading report…');
+                await loadReport();
+                setStatus('Report updated.');
+            } catch (err) {
+                setStatus(err?.message || 'Failed to reset settings', true);
+            }
+        });
+
+        // Chat functionality
+        const chatMessages = document.getElementById('chatMessages');
+        const chatInput = document.getElementById('chatInput');
+        const sendButton = document.getElementById('sendButton');
+        const clearChatButton = document.getElementById('clearChat');
+
+        function addMessage(content, isUser = false) {
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `message ${isUser ? 'user-message' : 'agent-message'}`;
+            
+            const avatar = document.createElement('span');
+            avatar.className = 'message-avatar';
+            avatar.textContent = isUser ? '👤' : '🤖';
+            
+            const text = document.createElement('div');
+            text.className = 'message-content';
+            text.innerHTML = formatMessage(content);
+            
+            messageDiv.appendChild(avatar);
+            messageDiv.appendChild(text);
+            chatMessages.appendChild(messageDiv);
+            
+            // Scroll to bottom
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+
+        function formatMessage(content) {
+            // Basic markdown-like formatting
+            return content
+                .replace(/\n/g, '<br>')
+                .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+                .replace(/\*(.*?)\*/g, '<em>$1</em>')
+                .replace(/`(.*?)`/g, '<code>$1</code>');
+        }
+
+        function showTypingIndicator() {
+            const indicator = document.createElement('div');
+            indicator.className = 'message agent-message typing-indicator';
+            indicator.id = 'typingIndicator';
+            indicator.innerHTML = `
+                <span class="message-avatar">🤖</span>
+                <div class="message-content">
+                    <span class="dot"></span>
+                    <span class="dot"></span>
+                    <span class="dot"></span>
+                </div>
+            `;
+            chatMessages.appendChild(indicator);
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+
+        function removeTypingIndicator() {
+            const indicator = document.getElementById('typingIndicator');
+            if (indicator) {
+                indicator.remove();
+            }
+        }
+
+        async function sendMessage() {
+            const question = chatInput.value.trim();
+            if (!question) return;
+            
+            // Clear input and disable send
+            chatInput.value = '';
+            sendButton.disabled = true;
+            chatInput.disabled = true;
+            
+            // Remove welcome message if present
+            const welcomeMsg = chatMessages.querySelector('.welcome-message');
+            if (welcomeMsg) {
+                welcomeMsg.remove();
+            }
+            
+            // Add user message
+            addMessage(question, true);
+            
+            // Show typing indicator
+            showTypingIndicator();
+            
+            try {
+                const response = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({ question })
+                });
+                
+                const data = await response.json();
+                
+                removeTypingIndicator();
+                
+                if (data.error) {
+                    addMessage(`Error: ${data.error}`);
+                } else {
+                    addMessage(data.response);
+                }
+                
+            } catch (error) {
+                removeTypingIndicator();
+                addMessage(`Error: ${error.message || 'Failed to send message'}`);
+            } finally {
+                sendButton.disabled = false;
+                chatInput.disabled = false;
+                chatInput.focus();
+            }
+        }
+
+        async function clearChat() {
+            try {
+                await fetch('/api/chat/clear', { method: 'POST' });
+                
+                // Clear chat UI
+                chatMessages.innerHTML = `
+                    <div class="welcome-message">
+                        <p>👋 Hi! I'm your Fabric Data Agent. Ask me anything about your data!</p>
+                        <p class="hint">Try questions like:</p>
+                        <ul>
+                            <li>"What were the total sales last month?"</li>
+                            <li>"Show me the top 5 customers by revenue"</li>
+                            <li>"What's the trend in product returns?"</li>
+                        </ul>
+                    </div>
+                `;
+            } catch (error) {
+                console.error('Error clearing chat:', error);
+            }
+        }
+
+        // Event listeners
+        sendButton.addEventListener('click', sendMessage);
+        
+        chatInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendMessage();
+            }
+        });
+
+        clearChatButton.addEventListener('click', clearChat);
+
+        document.getElementById('refreshReport').addEventListener('click', () => {
+            // Always re-embed so changes to workspace/report/dataset/RLS take effect
+            loadReport();
+        });
+
+        // Initialize on page load
+        document.addEventListener('DOMContentLoaded', () => {
+            loadReport();
+            chatInput.focus();
+        });
+    </script>
+</body>
+</html>
